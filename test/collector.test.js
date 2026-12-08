@@ -124,3 +124,40 @@ test('adds ordered Mayhem augments from League match history', () => {
   assert.equal(record.augmentData.playerCount, 2);
   assert.equal(record.schemaVersion, 3);
 });
+
+test('backfills match win/loss outcomes and final kills from League match history', () => {
+  const catalog = new Map();
+  const record = {
+    id:'123457',
+    queueId:2400,
+    player:'Friend#NA1',
+    win:null,
+    winningTeam:null,
+    participants:[
+      { name:'Friend#NA1', team:'ORDER', kills:9, won:null, isLocalPlayer:true },
+      { name:'Enemy#EUW', team:'CHAOS', kills:null, won:null },
+      { name:'Unknown Player 1', hasRiotId:false, team:'CHAOS', kills:3, won:null }
+    ]
+  };
+  const match = {
+    queueId:2400,
+    gameVersion:'16.23.1',
+    participantIdentities:[
+      { participantId:1, player:{ gameName:'Friend', tagLine:'NA1' } },
+      { participantId:2, player:{ gameName:'Enemy', tagLine:'EUW' } }
+    ],
+    participants:[
+      { participantId:1, stats:{ win:true, kills:11 } },
+      { participantId:2, stats:{ win:false, kills:7 } }
+    ]
+  };
+  assert.equal(applyAugmentsToRecord(record, match, catalog), true);
+  assert.equal(record.win, true);
+  assert.equal(record.winningTeam, 'ORDER');
+  assert.equal(record.participants[0].won, true);
+  assert.equal(record.participants[0].kills, 11);
+  assert.equal(record.participants[1].won, false);
+  assert.equal(record.participants[1].kills, 7);
+  assert.equal(record.participants[2].won, false);
+  assert.equal(applyAugmentsToRecord(record, match, catalog), false);
+});

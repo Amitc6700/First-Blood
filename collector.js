@@ -137,8 +137,8 @@ function augmentCatalogFromPayload(lists, definitions) {
 
 function applyAugmentsToRecord(record, match, catalog) {
   if (!record || !match || Number(match.queueId) !== MAYHEM_QUEUE_ID) return false;
-  const statsByIdentity = new Map();
-  const statsByParticipantId = new Map();
+  const detailsByIdentity = new Map();
+  const detailsByParticipantId = new Map();
   const participantsById = new Map((match.participants || []).map(player => [Number(player.participantId), player]));
   for (const identity of match.participantIdentities || []) {
     const player = identity?.player || {};
@@ -154,26 +154,71 @@ function applyAugmentsToRecord(record, match, catalog) {
       const details = catalog.get(id) || { id, name:`Augment ${id}`, rarity:'kUnknown', icon:`${id}.png` };
       augments.push({ ...details, order });
     }
-    statsByIdentity.set(riotIdKey(name), augments);
-    statsByParticipantId.set(Number(identity.participantId), augments);
+    const entry = {
+      augments,
+      won:typeof stats.win === 'boolean' ? stats.win : null,
+      kills:stats.kills != null && Number.isFinite(Number(stats.kills)) ? Number(stats.kills) : null
+    };
+    detailsByIdentity.set(riotIdKey(name), entry);
+    detailsByParticipantId.set(Number(identity.participantId), entry);
   }
 
   let matched = 0;
+  let changed = false;
   for (const participant of record.participants || []) {
-    const augments = statsByParticipantId.get(Number(participant.participantId)) || statsByIdentity.get(riotIdKey(participant.name));
-    if (!augments) continue;
-    participant.augments = augments;
+    const details = detailsByParticipantId.get(Number(participant.participantId)) || detailsByIdentity.get(riotIdKey(participant.name));
+    if (!details) continue;
     matched += 1;
+    if (!record.augmentData?.playerCount || details.augments.length > (participant.augments?.length || 0)) {
+      participant.augments = details.augments;
+      changed = true;
+    }
+    if (typeof participant.won !== 'boolean' && typeof details.won === 'boolean') {
+      participant.won = details.won;
+      changed = true;
+    }
+    if (details.kills != null && (participant.kills == null || details.kills > Number(participant.kills))) {
+      participant.kills = details.kills;
+      changed = true;
+    }
   }
   if (!matched) return false;
-  record.schemaVersion = Math.max(Number(record.schemaVersion || 0), 3);
-  record.augmentData = {
-    capturedAt:Date.now(),
-    gameVersion:match.gameVersion || null,
-    playerCount:matched,
-    source:'League client match history'
-  };
-  return true;
+
+  if (!record.winningTeam) {
+    const winner = (record.participants || []).find(participant => participant.won === true && participant.team);
+    if (winner) {
+      record.winningTeam = winner.team;
+      changed = true;
+    }
+  }
+  if (record.winningTeam) {
+    for (const participant of record.participants || []) {
+      if (typeof participant.won !== 'boolean' && participant.team) {
+        participant.won = participant.team === record.winningTeam;
+        changed = true;
+      }
+    }
+  }
+  if (typeof record.win !== 'boolean') {
+    const localKey = riotIdKey(record.player);
+    const local = (record.participants || []).find(participant => participant.isLocalPlayer || (localKey && riotIdKey(participant.name) === localKey));
+    if (typeof local?.won === 'boolean') {
+      record.win = local.won;
+      changed = true;
+    }
+  }
+
+  if (!record.augmentData?.playerCount) {
+    record.schemaVersion = Math.max(Number(record.schemaVersion || 0), 3);
+    record.augmentData = {
+      capturedAt:Date.now(),
+      gameVersion:match.gameVersion || null,
+      playerCount:matched,
+      source:'League client match history'
+    };
+    changed = true;
+  }
+  return changed;
 }
 
 async function readAugmentCatalog(lockfile) {
@@ -233,14 +278,20 @@ function createCollector({ dataFile, intervalMs = 2000 } = {}) {
     const existing = records.findIndex(item => item.id === record.id);
     if (existing >= 0) {
       const previous = records[existing];
+      const previousPlayers = new Map((previous.participants || []).map(player => [riotIdKey(player.name), player]));
       if (!record.augmentData && previous.augmentData) {
-        const previousPlayers = new Map((previous.participants || []).map(player => [riotIdKey(player.name), player]));
         for (const participant of record.participants || []) {
           const augments = previousPlayers.get(riotIdKey(participant.name))?.augments;
           if (augments?.length) participant.augments = augments;
         }
         record.augmentData = previous.augmentData;
         record.schemaVersion = Math.max(Number(record.schemaVersion || 0), Number(previous.schemaVersion || 0));
+      }
+      if (typeof record.win !== 'boolean' && typeof previous.win === 'boolean') record.win = previous.win;
+      if (!record.winningTeam && previous.winningTeam) record.winningTeam = previous.winningTeam;
+      for (const participant of record.participants || []) {
+        const previousPlayer = previousPlayers.get(riotIdKey(participant.name));
+        if (typeof participant.won !== 'boolean' && typeof previousPlayer?.won === 'boolean') participant.won = previousPlayer.won;
       }
       records[existing] = record;
     }
@@ -356,7 +407,9 @@ function createCollector({ dataFile, intervalMs = 2000 } = {}) {
     for (const record of records) {
       if (attempted >= limit) break;
       const recordId = String(record.id || '');
-      if (record.augmentData?.playerCount || Number(augmentRetryAt.get(recordId) || 0) > Date.now()) continue;
+      const needsAugments = !record.augmentData?.playerCount;
+      const needsOutcome = typeof record.win !== 'boolean' || (record.participants || []).some(participant => typeof participant.won !== 'boolean');
+      if ((!needsAugments && !needsOutcome) || Number(augmentRetryAt.get(recordId) || 0) > Date.now()) continue;
       attempted += 1;
       try {
         const match = await requestJson({
